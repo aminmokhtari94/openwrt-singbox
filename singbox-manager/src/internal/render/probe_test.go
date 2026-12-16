@@ -87,7 +87,7 @@ func TestBuildProbeConfigRendersNodesAndSkipsUnsupported(t *testing.T) {
 		{ID: "off", Enabled: false, Type: "vless", Server: "example.com", Port: 443, UUID: "u"},
 	}
 
-	data, tags, skipped, err := BuildProbeConfig(nodes, ProbeAPI{Listen: "127.0.0.1:19090", Secret: "s3cr3t"})
+	data, tags, skipped, err := BuildProbeConfig(nodes, ProbeAPI{Listen: "127.0.0.1:19090", Secret: "s3cr3t"}, nil)
 	if err != nil {
 		t.Fatalf("build probe config: %v", err)
 	}
@@ -122,8 +122,58 @@ func TestBuildProbeConfigRendersNodesAndSkipsUnsupported(t *testing.T) {
 	if document.Experimental.ClashAPI.Secret != "s3cr3t" {
 		t.Fatalf("clash api secret not set: %q", document.Experimental.ClashAPI.Secret)
 	}
-	// direct + block + the single renderable node.
-	if len(document.Outbounds) != 3 {
-		t.Fatalf("expected 3 outbounds (direct, block, ok), got %d", len(document.Outbounds))
+	// direct + the single renderable node (sing-box 1.13 has no block outbound).
+	if len(document.Outbounds) != 2 {
+		t.Fatalf("expected 2 outbounds (direct, ok), got %d", len(document.Outbounds))
+	}
+}
+
+// The probe must resolve node hostnames with the runtime's bootstrap resolver:
+// testing through a different resolver reports nodes healthy that cannot
+// connect in use (seen: runtime used a UDP server that dropped the node's
+// hostname, the probe used the system resolver and passed).
+func TestBuildProbeConfigUsesRuntimeBootstrapResolver(t *testing.T) {
+	cfg := targetConfig()
+	resolver := BootstrapResolver(cfg)
+	if resolver["tag"] != "local_udp" || resolver["server"] != "223.5.5.5" {
+		t.Fatalf("bootstrap resolver = %v, want rendered local_udp", resolver)
+	}
+
+	nodes := []managerconfig.Node{cfg.Nodes["vless1"]}
+	nodes[0].Server = "proxy.example.com"
+	data, _, _, err := BuildProbeConfig(nodes, ProbeAPI{Listen: "127.0.0.1:19090"}, resolver)
+	if err != nil {
+		t.Fatalf("build probe config: %v", err)
+	}
+	var document struct {
+		DNS struct {
+			Servers []map[string]any `json:"servers"`
+		} `json:"dns"`
+		Outbounds []map[string]any `json:"outbounds"`
+		Route     struct {
+			DefaultDomainResolver string `json:"default_domain_resolver"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(data, &document); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(document.DNS.Servers) != 1 || document.DNS.Servers[0]["server"] != "223.5.5.5" {
+		t.Fatalf("probe dns servers = %v, want the runtime bootstrap resolver", document.DNS.Servers)
+	}
+	if document.Route.DefaultDomainResolver != "local_udp" {
+		t.Fatalf("default_domain_resolver = %q", document.Route.DefaultDomainResolver)
+	}
+	for _, outbound := range document.Outbounds {
+		if outbound["domain_resolver"] != "local_udp" {
+			t.Fatalf("outbound %v resolves with %v, want local_udp", outbound["tag"], outbound["domain_resolver"])
+		}
+	}
+}
+
+func TestBootstrapResolverFallsBackToSystem(t *testing.T) {
+	cfg := targetConfig()
+	cfg.DNSServers = map[string]managerconfig.DNSServer{}
+	if got := BootstrapResolver(cfg); got["type"] != "local" {
+		t.Fatalf("no DNS servers: bootstrap = %v, want system (local)", got)
 	}
 }

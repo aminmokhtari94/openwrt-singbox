@@ -95,7 +95,6 @@ func renderInbounds(cfg managerconfig.Config) []map[string]any {
 			"tag":         "mixed-in",
 			"listen":      cfg.Manager.MixedListen,
 			"listen_port": cfg.Manager.MixedPort,
-			"sniff":       true,
 		},
 	}
 
@@ -105,7 +104,6 @@ func renderInbounds(cfg managerconfig.Config) []map[string]any {
 			"tag":         "tproxy-in",
 			"listen":      "::",
 			"listen_port": cfg.Manager.TProxyPort,
-			"sniff":       true,
 		})
 	}
 
@@ -134,7 +132,6 @@ func renderInbounds(cfg managerconfig.Config) []map[string]any {
 			"interface_name": "singbox0",
 			"auto_route":     cfg.TUN.AutoRoute,
 			"auto_redirect":  cfg.TUN.AutoRedirect,
-			"sniff":          true,
 			"address":        addresses,
 		})
 	}
@@ -145,7 +142,6 @@ func renderInbounds(cfg managerconfig.Config) []map[string]any {
 func renderOutbounds(cfg managerconfig.Config) ([]map[string]any, string, error) {
 	outbounds := []map[string]any{
 		{"type": "direct", "tag": "direct"},
-		{"type": "block", "tag": "block"},
 	}
 
 	group := cfg.ActiveGroup()
@@ -332,10 +328,19 @@ type ProbeAPI struct {
 // Clash API knows the node by. Nodes whose transport sing-box cannot render, or
 // that collide on an outbound tag, are omitted and reported in skipped so the
 // caller can surface an explicit per-node error instead of a silent pass.
-func BuildProbeConfig(nodes []managerconfig.Node, api ProbeAPI) (data []byte, tags map[string]string, skipped map[string]error, err error) {
+//
+// resolver is the DNS server that resolves node server hostnames — pass
+// BootstrapResolver(cfg) so the probe resolves exactly as the runtime does; a
+// node that only works with a different resolver would otherwise test healthy
+// and still fail in use. nil falls back to the system resolver.
+func BuildProbeConfig(nodes []managerconfig.Node, api ProbeAPI, resolver map[string]any) (data []byte, tags map[string]string, skipped map[string]error, err error) {
+	if resolver == nil {
+		resolver = map[string]any{"type": "local", "tag": syntheticBootstrapTag}
+	}
+	resolverTag := stringValue(resolver["tag"])
+
 	outbounds := []map[string]any{
 		{"type": "direct", "tag": "direct"},
-		{"type": "block", "tag": "block"},
 	}
 	tags = map[string]string{}
 	skipped = map[string]error{}
@@ -365,10 +370,14 @@ func BuildProbeConfig(nodes []managerconfig.Node, api ProbeAPI) (data []byte, ta
 		tags[node.ID] = tag
 		outbounds = append(outbounds, outbound)
 	}
+	applyOutboundDomainResolvers(outbounds, domainResolvers{bootstrap: resolverTag})
 
 	document := map[string]any{
 		"log":       map[string]any{"level": "error", "timestamp": true},
+		"dns":       map[string]any{"servers": []map[string]any{resolver}},
 		"outbounds": outbounds,
+		// sing-box 1.13 refuses to start when any dialer lacks a resolver.
+		"route": map[string]any{"default_domain_resolver": resolverTag},
 		"experimental": map[string]any{
 			"clash_api": map[string]any{
 				"external_controller": api.Listen,
@@ -697,6 +706,19 @@ type domainResolvers struct {
 	bootstrap string
 }
 
+// BootstrapResolver returns the rendered DNS server the runtime config resolves
+// outbound server hostnames with, for probes that must resolve the same way.
+func BootstrapResolver(cfg managerconfig.Config) map[string]any {
+	servers := enabledDNSServers(cfg)
+	tag := bootstrapResolverTag(servers)
+	for _, server := range servers {
+		if server.ID == tag {
+			return renderDNSServer(server)
+		}
+	}
+	return map[string]any{"type": "local", "tag": syntheticBootstrapTag}
+}
+
 func resolversForActiveGroup(cfg managerconfig.Config) domainResolvers {
 	return domainResolvers{bootstrap: bootstrapResolverTag(enabledDNSServers(cfg))}
 }
@@ -759,7 +781,7 @@ func applyOutboundDomainResolvers(outbounds []map[string]any, resolvers domainRe
 
 func supportsDomainResolver(outbound map[string]any) bool {
 	switch stringValue(outbound["type"]) {
-	case "selector", "urltest", "block":
+	case "selector", "urltest":
 		return false
 	default:
 		return true
@@ -867,11 +889,29 @@ func defaultDNSPort(dnsType string) int {
 }
 
 func renderRoute(cfg managerconfig.Config, proxyTag string, resolvers domainResolvers) routeConfig {
+	route := renderRouteRules(cfg, proxyTag, resolvers)
+	if route.Final == blockTarget {
+		// route.final must name an outbound; block is a catch-all reject rule
+		// appended after every other rule instead.
+		route.Final = "direct"
+		route.Rules = append(route.Rules, map[string]any{"action": "reject"})
+	}
+	return route
+}
+
+func renderRouteRules(cfg managerconfig.Config, proxyTag string, resolvers domainResolvers) routeConfig {
 	route := routeConfig{
 		Final:                 routeFinal(cfg, proxyTag),
 		AutoDetectInterface:   true,
 		DefaultDomainResolver: resolvers.bootstrap,
 	}
+
+	// sing-box 1.13 removed inbound-level sniffing; it is a route action now and
+	// must precede the protocol:dns hijack rule, which matches on its result.
+	route.Rules = append(route.Rules, map[string]any{
+		"inbound": sniffInbounds(cfg),
+		"action":  "sniff",
+	})
 
 	if dnsHijackEnabled(cfg) {
 		route.Rules = append(route.Rules,
@@ -903,11 +943,14 @@ func renderRoute(cfg managerconfig.Config, proxyTag string, resolvers domainReso
 					used[id] = true
 				}
 			}
-			outbound := rule.Outbound
-			if outbound == "proxy" || outbound == "" {
-				outbound = proxyTag
+			switch outbound := rule.Outbound; outbound {
+			case blockTarget:
+				entry["action"] = "reject"
+			case "proxy", "":
+				entry["outbound"] = proxyTag
+			default:
+				entry["outbound"] = outbound
 			}
-			entry["outbound"] = outbound
 			route.Rules = append(route.Rules, entry)
 		}
 	}
@@ -964,6 +1007,23 @@ func normalizeSourceCIDRs(sources []string) []string {
 		cidrs = append(cidrs, source+"/128")
 	}
 	return cidrs
+}
+
+// blockTarget is the user-facing "block" choice. sing-box 1.13 removed the
+// block outbound, so it renders as a reject route action instead.
+const blockTarget = "block"
+
+// sniffInbounds lists the inbounds whose traffic is sniffed (protocol/domain
+// detection). dns-in is left out: its rule matches on the inbound alone.
+func sniffInbounds(cfg managerconfig.Config) []string {
+	tags := []string{"mixed-in"}
+	if cfg.UsesTProxy() {
+		tags = append(tags, "tproxy-in")
+	}
+	if cfg.TUN.Enabled {
+		tags = append(tags, "tun-in")
+	}
+	return tags
 }
 
 // dnsInboundTag is the direct inbound the firewall redirects router-bound DNS to.

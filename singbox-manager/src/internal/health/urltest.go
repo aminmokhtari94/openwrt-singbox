@@ -39,6 +39,9 @@ type ProbeOptions struct {
 	Timeout time.Duration
 	// Concurrency bounds simultaneous delay tests. Defaults to 16.
 	Concurrency int
+	// Resolver is the DNS server entry node hostnames are resolved with; use
+	// render.BootstrapResolver so results match the runtime. nil = system.
+	Resolver map[string]any
 }
 
 // ProbeNodes delay-tests every node through its real outbound and returns a
@@ -102,7 +105,7 @@ func ProbeNodes(ctx context.Context, opts ProbeOptions, nodes []managerconfig.No
 		return results
 	}
 
-	cfgData, tags, skipped, err := render.BuildProbeConfig(valid, api)
+	cfgData, tags, skipped, err := render.BuildProbeConfig(valid, api, opts.Resolver)
 	if err != nil {
 		return markAll(results, valid, "error", fmt.Sprintf("build probe config: %v", err))
 	}
@@ -196,6 +199,7 @@ func precheckNodes(ctx context.Context, opts ProbeOptions, nodes []managerconfig
 			cfg, _, skipped, err := render.BuildProbeConfig(
 				[]managerconfig.Node{node},
 				render.ProbeAPI{Listen: "127.0.0.1:0"},
+				opts.Resolver,
 			)
 			if err != nil {
 				verdicts[i] = verdict{node: node, err: fmt.Sprintf("render: %v", err)}

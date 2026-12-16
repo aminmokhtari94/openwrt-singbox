@@ -1579,8 +1579,9 @@ func nodesURLTest(configPath string, raw json.RawMessage) map[string]any {
 // test URL falls back to the health package default when the caller omits it.
 func probeOptions(cfg managerconfig.Config, testURL string) health.ProbeOptions {
 	return health.ProbeOptions{
-		Binary:  cfg.Manager.SingBoxBinary,
-		TestURL: testURL,
+		Binary:   cfg.Manager.SingBoxBinary,
+		TestURL:  testURL,
+		Resolver: render.BootstrapResolver(cfg),
 	}
 }
 

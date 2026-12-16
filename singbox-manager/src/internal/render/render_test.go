@@ -599,10 +599,12 @@ func TestRenderDNSHijackInboundAndRoute(t *testing.T) {
 	if dnsIn == nil || dnsIn["type"] != "direct" || dnsIn["listen_port"] != float64(cfg.Manager.DNSPort) {
 		t.Fatalf("missing dns-in direct inbound on dns_port %d:\n%s", cfg.Manager.DNSPort, data)
 	}
-	if len(document.Route.Rules) < 2 ||
-		document.Route.Rules[0]["action"] != "hijack-dns" || document.Route.Rules[0]["inbound"] == nil ||
-		document.Route.Rules[1]["action"] != "hijack-dns" || document.Route.Rules[1]["protocol"] != "dns" {
-		t.Fatalf("expected leading hijack-dns rules for dns-in and protocol dns:\n%s", data)
+	// sniff must run first: the protocol:dns rule matches on its result.
+	if len(document.Route.Rules) < 3 ||
+		document.Route.Rules[0]["action"] != "sniff" ||
+		document.Route.Rules[1]["action"] != "hijack-dns" || document.Route.Rules[1]["inbound"] == nil ||
+		document.Route.Rules[2]["action"] != "hijack-dns" || document.Route.Rules[2]["protocol"] != "dns" {
+		t.Fatalf("expected sniff then hijack-dns rules for dns-in and protocol dns:\n%s", data)
 	}
 
 	cfg.Transparent.DNSHijack = false
@@ -752,5 +754,72 @@ func TestRenderXHTTPTransportUnsupported(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "xhttp") || !strings.Contains(err.Error(), "not supported") {
 		t.Fatalf("error = %q, want a clear xhttp-not-supported message", err)
+	}
+}
+
+// sing-box 1.13 removed the block outbound and inbound-level sniff fields; a
+// config that still carries them fails to load.
+func TestRenderUsesSingBox113RuleActions(t *testing.T) {
+	cfg := targetConfig()
+	cfg.TUN.Enabled = true
+	cfg.RouteRules["r05_dev126_block"] = managerconfig.RouteRule{
+		ID: "r05_dev126_block", Enabled: true, Name: "Device 126 block",
+		Group: "home", Sources: []string{"192.168.200.126/32"}, Outbound: "block",
+	}
+	group := cfg.Groups["home"]
+	group.RouteFinal = "block"
+	cfg.Groups["home"] = group
+
+	data, err := Render(cfg)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	var document struct {
+		Inbounds  []map[string]any `json:"inbounds"`
+		Outbounds []map[string]any `json:"outbounds"`
+		Route     struct {
+			Rules []map[string]any `json:"rules"`
+			Final string           `json:"final"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(data, &document); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	for _, inbound := range document.Inbounds {
+		if _, ok := inbound["sniff"]; ok {
+			t.Fatalf("inbound %v still carries legacy sniff field", inbound["tag"])
+		}
+	}
+	for _, outbound := range document.Outbounds {
+		if outbound["type"] == "block" {
+			t.Fatalf("legacy block outbound rendered:\n%s", data)
+		}
+	}
+
+	rules := document.Route.Rules
+	if len(rules) == 0 || rules[0]["action"] != "sniff" {
+		t.Fatalf("expected leading sniff rule:\n%s", data)
+	}
+	inbounds, _ := json.Marshal(rules[0]["inbound"])
+	if string(inbounds) != `["mixed-in","tproxy-in","tun-in"]` {
+		t.Fatalf("sniff rule inbounds = %s", inbounds)
+	}
+
+	var blockRule map[string]any
+	for _, rule := range rules {
+		if src, _ := json.Marshal(rule["source_ip_cidr"]); string(src) == `["192.168.200.126/32"]` {
+			blockRule = rule
+		}
+	}
+	if blockRule == nil || blockRule["action"] != "reject" || blockRule["outbound"] != nil {
+		t.Fatalf("block route rule not rendered as reject action: %v", blockRule)
+	}
+
+	last := rules[len(rules)-1]
+	if len(last) != 1 || last["action"] != "reject" {
+		t.Fatalf("block final must end with an unconditional reject rule, got %v", last)
+	}
+	if document.Route.Final != "direct" {
+		t.Fatalf("route.final must name a real outbound, got %q", document.Route.Final)
 	}
 }

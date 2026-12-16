@@ -54,14 +54,12 @@
     {
       "listen": "0.0.0.0",
       "listen_port": 2080,
-      "sniff": true,
       "tag": "mixed-in",
       "type": "mixed"
     },
     {
       "listen": "::",
       "listen_port": 7893,
-      "sniff": true,
       "tag": "tproxy-in",
       "type": "tproxy"
     },
@@ -77,10 +75,6 @@
       "domain_resolver": "local_udp",
       "tag": "direct",
       "type": "direct"
-    },
-    {
-      "tag": "block",
-      "type": "block"
     },
     {
       "domain_resolver": "local_udp",
@@ -115,6 +109,13 @@
   ],
   "route": {
     "rules": [
+      {
+        "action": "sniff",
+        "inbound": [
+          "mixed-in",
+          "tproxy-in"
+        ]
+      },
       {
         "action": "hijack-dns",
         "inbound": [
