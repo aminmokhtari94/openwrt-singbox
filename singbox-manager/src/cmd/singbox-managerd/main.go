@@ -318,6 +318,7 @@ func runServe(args []string) {
 	startSubscriptionScheduler(*configPath)
 	startRuleSetScheduler(*configPath)
 	startRuntimeSupervisor(*configPath)
+	startFailoverWatchdog(*configPath)
 	startSignalCleanup(*configPath)
 
 	log.Printf("singbox-managerd listening on %s", cfg.SocketPath)
